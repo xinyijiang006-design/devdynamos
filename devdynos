@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>DevDynamos Gesture Runner 🏃‍♂</title>
+  <style>
+    body {
+      margin: 0;
+      background: #2e8b57; /* outside green */
+      color: black;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      overflow: hidden;
+      user-select: none;
+    }
+    #gameCanvas {
+      background: linear-gradient(#a3d9f7, #60a8d6); /* inside blue */
+      margin-top: 10px;
+      border-radius: 12px;
+      box-shadow: 0 0 12px #0a8;
+      display: block;
+      position: relative;
+      z-index: 1;
+    }
+    .hud {
+      margin-top: 8px;
+      font-size: 20px;
+      color: #004d00;
+      font-weight: bold;
+    }
+    #video {
+      position: fixed;
+      right: 10px;
+      top: 10px;
+      width: 160px;
+      height: auto;
+      border: 2px solid #0a8;
+      border-radius: 8px;
+      z-index: 10;
+    }
+    button {
+      margin-top: 10px;
+      padding: 8px 14px;
+      background-color: #0a8;
+      color: white;
+      border: none;
+      border-radius: 5px;
+      cursor: pointer;
+      font-weight: bold;
+      font-size: 16px;
+    }
+    button:hover {
+      background-color: #076;
+    }
+  </style>
+</head>
+<body>
+  <h2>DevDynamos Gesture Runner 🏃‍♂🖐✊</h2>
+  <p>🖐 Open hand = Jump | ✊ Closed fist = Squat | No Gesture = Walk<br>
+     Keyboard: Space/Up = Jump | Down/S = Squat<br>
+     Mouse: Left Click = Jump | Right Click = Squat</p>
+
+  <!-- Webcam Video Feed -->
+  <video id="video" autoplay playsinline muted></video>
+
+  <!-- Game Canvas -->
+  <canvas id="gameCanvas" width="800" height="400"></canvas>
+
+  <!-- Score Display -->
+  <div class="hud">Score: <span id="score">0</span></div>
+
+  <!-- Background Music -->
+  <audio id="bgMusic" loop>
+    <source src="https://www.bensound.com/bensound-music/bensound-epic.mp3" type="audio/mp3">
+    Your browser does not support the audio element.
+  </audio>
+
+  <!-- Toggle Music Button -->
+  <button onclick="toggleMusic()">🔊 Toggle Music</button>
+
+  <!-- TensorFlow.js & Handpose -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-core"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-converter"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgl"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/handpose"></script>
+
+  <script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const scoreEl = document.getElementById('score');
+    const bgMusic = document.getElementById("bgMusic");
+
+    let model, running = false, score = 0;
+
+    // Input flags for keyboard/mouse
+    let keyboardJump = false;
+    let keyboardSquat = false;
+    let mouseJump = false;
+    let mouseSquat = false;
+
+    // Load images
+    const playerImg = new Image();
+    playerImg.src = "https://i.imgur.com/JYUB0m3.png"; // stickman
+
+    // Obstacle images (some free icons from imgur or similar)
+    const buildingImg = new Image();
+    buildingImg.src = "https://i.imgur.com/5vV2ohf.png"; // building
+
+    const lampPostImg = new Image();
+    lampPostImg.src = "https://i.imgur.com/jN3a1vL.png"; // lamp post
+
+    const postOfficeImg = new Image();
+    postOfficeImg.src = "https://i.imgur.com/wDx7wxG.png"; // post office (simple building)
+
+    // Background layers (simple colored rectangles for now)
+    const groundY = 360;
+
+    // Player state & properties
+    const player = {x: 50, y: 300, w: 40, h: 60, vy: 0, state: "walking", walkFrame: 0, walkDirection: 1};
+
+    const obstacles = [];
+    let lastObstacle = 0;
+
+    // Setup camera & model
+    async function setupCamera() {
+      const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:"user"}});
+      video.srcObject = stream;
+      return new Promise(res => video.onloadedmetadata = () => res(video));
+    }
+
+    // Initialize game
+    async function init() {
+      await setupCamera();
+      await tf.setBackend("webgl");
+      model = await handpose.load();
+
+      bgMusic.volume = 0.4;
+      bgMusic.play().catch(() => {
+        console.warn("Autoplay blocked — will play after user gesture");
+      });
+
+      running = true;
+      requestAnimationFrame(loop);
+    }
+
+    // Toggle music button handler
+    function toggleMusic() {
+      if (bgMusic.paused) {
+        bgMusic.play();
+      } else {
+        bgMusic.pause();
+      }
+    }
+
+    // Detect gesture based on landmarks
+    function detectGesture(landmarks) {
+      if (!landmarks) return "none";
+      const palmBase = landmarks[0]; // wrist
+      const indexTip = landmarks[8];
+      const pinkyTip = landmarks[20];
+
+      const spread = Math.hypot(indexTip[0]-pinkyTip[0], indexTip[1]-pinkyTip[1]);
+      const dist = Math.hypot(indexTip[0]-palmBase[0], indexTip[1]-palmBase[1]);
+
+      if (spread > 100 && dist > 100) return "open";  // open palm (jump)
+      if (spread < 60) return "closed";              // closed fist (squat)
+      return "none";                                 // no gesture (walk)
+    }
+
+    // Combine inputs from gesture, keyboard, and mouse into final gesture
+    function getFinalGesture(gestureFromHand) {
+      // Priority: Keyboard/Mouse over Hand Gesture
+
+      if (keyboardJump || mouseJump) return "open";
+      if (keyboardSquat || mouseSquat) return "closed";
+      return gestureFromHand;
+    }
+
+    // Update player position and animation based on gesture
+    function updatePlayer(gesture) {
+      // Horizontal walk animation - move player slightly left and right to simulate walking
+      if (gesture === "none") {
+        player.state = "walking";
+        player.walkFrame += 0.15 * player.walkDirection;
+        if (player.walkFrame > 5 || player.walkFrame < 0) player.walkDirection *= -1;
+        player.x += 0.7 * player.walkDirection;
+        if (player.x < 40) player.x = 40;
+        if (player.x > 60) player.x = 60;
+      } else {
+        player.walkFrame = 0;
+        player.x = 50;
+      }
+
+      if (gesture === "open" && player.y >= 300) {
+        player.vy = -14; // jump higher for better look
+        player.state = "jumping";
+      }
+
+      if (gesture === "closed") {
+        player.h = 30; // squat smaller height
+        player.state = "squatting";
+      } else {
+        player.h = 60;
+      }
+
+      // Gravity and vertical movement
+      player.vy += 0.6; // gravity acceleration
+      player.y += player.vy;
+      if (player.y > 300) {
+        player.y = 300;
+        player.vy = 0;
+        if (gesture !== "closed" && gesture !== "open") player.state = "walking";
+      }
+    }
+
+    // Spawn obstacles with variety
+    function spawnObstacle(time) {
+      if (time - lastObstacle > 1800) {
+        const rand = Math.random();
+        let type = "building";
+        if (rand < 0.3) type = "lampPost";
+        else if (rand < 0.5) type = "postOffice";
+        else type = "building";
+
+        let obstacle = {x: 800, y: 0, w: 0, h: 0, type: type};
+        if (type === "building") {
+          obstacle.w = 40;
+          obstacle.h = 60;
+          obstacle.y = 300;
+        } else if (type === "lampPost") {
+          obstacle.w = 30;
+          obstacle.h = 80;
+          obstacle.y = 280; // slightly taller and lower
+        } else if (type === "postOffice") {
+          obstacle.w = 70;
+          obstacle.h = 70;
+          obstacle.y = 290;
+        }
+
+        obstacles.push(obstacle);
+        lastObstacle = time;
+      }
+    }
+
+    // Update obstacles positions & remove passed ones
+    function updateObstacles() {
+      for (let o of obstacles) {
+        o.x -= 6;
+      }
+      while (obstacles.length && obstacles[0].x + obstacles[0].w < 0) {
+        obstacles.shift();
+        score++;
+        scoreEl.innerText = score;
+      }
+    }
+
+    // Check for collisions
+    function checkCollisions() {
+      for (let o of obstacles) {
+        if (player.x < o.x + o.w &&
+            player.x + player.w > o.x &&
+            player.y < o.y + o.h &&
+            player.y + player.h > o.y) {
+          running = false;
+          bgMusic.pause();
+          alert("💥 Game Over! Your Score: " + score);
+          window.location.reload();
+        }
+      }
+    }
+
+    // Draw background scenery
+    function drawBackground() {
+      // Sky gradient already set as canvas background
+
+      // Ground
+      ctx.fillStyle = '#2e8b57'; // green grass
+      ctx.fillRect(0, groundY, canvas.width, canvas.height - groundY);
+
+      // Road (gray strip)
+      ctx.fillStyle = '#555';
+      ctx.fillRect(0, groundY + 30, canvas.width, 40);
+
+      // Road stripes (simple dashed lines)
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 4;
+      ctx.setLineDash([20, 30]);
+      ctx.beginPath();
+      ctx.moveTo(0, groundY + 50);
+      ctx.lineTo(canvas.width, groundY + 50);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Draw obstacles based on their type
+    function drawObstacle(obstacle) {
+      switch(obstacle.type) {
+        case "building":
+          ctx.drawImage(buildingImg, obstacle.x, obstacle.y - obstacle.h + 60, obstacle.w, obstacle.h);
+          break;
+        case "lampPost":
+          ctx.drawImage(lampPostImg, obstacle.x, obstacle.y - obstacle.h + 80, obstacle.w, obstacle.h);
+          break;
+        case "postOffice":
+          ctx.drawImage(postOfficeImg, obstacle.x, obstacle.y - obstacle.h + 70, obstacle.w, obstacle.h);
+          break;
+        default:
+          ctx.fillStyle = 'red';
+          ctx.fillRect(obstacle.x, obstacle.y - obstacle.h, obstacle.w, obstacle.h);
+      }
+    }
+
+    // Draw player with simple animation frame change
+    function drawPlayer() {
+      ctx.drawImage(playerImg, player.x, player.y, player.w, player.h);
+    }
+
+    // Main game loop
+    async function loop(time) {
+      if (!running) return;
+
+      // Draw background
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      drawBackground();
+
+      // Spawn and update obstacles
+      spawnObstacle(time);
+      updateObstacles();
+
+      // Draw obstacles
+      for (let o of obstacles) {
+        drawObstacle(o);
+      }
+
+      // Detect hand gestures
+      const hands = await model.estimateHands(video);
+      let gesture = "none";
+      if (hands.length > 0) {
+        gesture = detectGesture(hands[0].landmarks);
+        document.title = "Gesture: " + gesture;
+      }
+
+      // Combine input methods
+      const finalGesture = getFinalGesture(gesture);
+
+      // Update and draw player
+      updatePlayer(finalGesture);
+      drawPlayer();
+
+      // Check collisions
+      checkCollisions();
+
+      requestAnimationFrame(loop);
+    }
+
+    // Keyboard controls
+    window.addEventListener('keydown', e => {
+      if (e.repeat) return; // ignore auto repeat
+      if (e.code === "Space" || e.code === "ArrowUp") {
+        keyboardJump = true;
+      }
+      if (e.code === "ArrowDown" || e.key.toLowerCase() === "s") {
+        keyboardSquat = true;
+      }
+    });
+    window.addEventListener('keyup', e => {
+      if (e.code === "Space" || e.code === "ArrowUp") {
+        keyboardJump = false;
+      }
+      if (e.code === "ArrowDown" || e.key.toLowerCase() === "s") {
+        keyboardSquat = false;
+      }
+    });
+
+    // Mouse controls
+    window.addEventListener('mousedown', e => {
+      if (e.button === 0) { // left click
+        mouseJump = true;
+      }
+      if (e.button === 2) { // right click
+        mouseSquat = true;
+      }
+    });
+    window.addEventListener('mouseup', e => {
+      if (e.button === 0) {
+        mouseJump = false;
+      }
+      if (e.button === 2) {
+        mouseSquat = false;
+      }
+    });
+
+    // Prevent context menu on right click (to use right-click squat)
+    window.addEventListener('contextmenu', e => {
+      e.preventDefault();
+    });
+
+    init();
+  </script>
+</body>
+</html>
